@@ -16,13 +16,16 @@ sys.path.insert(0, str(ROOT))
 import otel_sink as os_  # noqa: E402
 
 
-def event(session, cost, inp, cache, name="api_request"):
-    return {"resourceLogs": [{"scopeLogs": [{"logRecords": [{"attributes": [
+def event(session, cost, inp, cache, name="api_request", cache_creation=None):
+    attributes = [
         {"key": "event.name", "value": {"stringValue": name}},
         {"key": "session.id", "value": {"stringValue": session}},
         {"key": "cost_usd", "value": {"doubleValue": cost}},
         {"key": "input_tokens", "value": {"intValue": str(inp)}},
-        {"key": "cache_read_tokens", "value": {"intValue": str(cache)}}]}]}]}]}
+        {"key": "cache_read_tokens", "value": {"intValue": str(cache)}}]
+    if cache_creation is not None:
+        attributes.append({"key": "cache_creation_tokens", "value": {"intValue": str(cache_creation)}})
+    return {"resourceLogs": [{"scopeLogs": [{"logRecords": [{"attributes": attributes}]}]}]}
 
 
 class OtelSinkTest(unittest.TestCase):
@@ -137,6 +140,26 @@ class OtelSinkTest(unittest.TestCase):
 
     def test_4_summary_of_missing_day_is_empty(self):
         self.assertEqual(os_.summary("1999-01-01"), {})
+
+    def test_4b_summary_includes_cache_creation_tokens(self):
+        day = "2000-01-01"
+        events = [
+            event("demo-a", 0.25, 10, 100, cache_creation=50),
+            event("demo-a", 0.25, 10, 100, name="claude_code.api_request", cache_creation=25),
+            event("demo-a", 0.25, 10, 100),
+            event("demo-b", 0.25, 10, 100),
+            event("demo-a", 9.0, 1, 1, name="tool_result", cache_creation=999),
+        ]
+        p = os_.DIR / ("%s_logs.jsonl" % day)
+        p.write_text("".join(json.dumps({"d": e}) + "\n" for e in events), encoding="utf-8")
+        sessions = os_.summary(day)
+        self.assertEqual(sessions["demo-a"], {
+            "cost_usd": 0.75, "input": 30, "output": 0,
+            "cache_read": 300, "cache_creation": 75, "requests": 3,
+        })
+        self.assertEqual(list(sessions["demo-a"]),
+                         ["cost_usd", "input", "output", "cache_read", "cache_creation", "requests"])
+        self.assertEqual(sessions["demo-b"]["cache_creation"], 0)
 
     def test_5_negative_control_filter_matters(self):
         # if the summary did not filter by event.name, the tool_result event (cost 9.0) would be counted
